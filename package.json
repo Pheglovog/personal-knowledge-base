@@ -1,0 +1,29 @@
+{
+  "name": "personal-knowledge-base",
+  "version": "1.0.0",
+  "description": "Personal knowledge base using LangChain",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node examples/basic.js"
+  },
+  "keywords": [
+    "langchain",
+    "knowledge-base",
+    "ai"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@langchain/community": "^0.3.35",
+    "@langchain/core": "^0.3.42",
+    "@langchain/openai": "^0.4.7",
+    "chalk": "^5.6.2",
+    "cli-spinners": "^3.4.0",
+    "dotenv": "^16.4.7",
+    "langchain": "^0.3.11",
+    "ora": "^9.1.0",
+    "uuid": "^13.0.0"
+  }
+}
