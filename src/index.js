@@ -1,10 +1,8 @@
-import { ChatOpenAI } from "@langchain/openai";
+import { ChatOpenAI, OpenAIEmbeddings } from "@langchain/openai";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
-import { VectorStore } from "@langchain/core/vectorstores";
 import { MemoryVectorStore } from "langchain/vectorstores/memory";
-import { OpenAIEmbeddings } from "@langchain/openai";
 import { Document } from "@langchain/core/documents";
-import fs from "fs";
+import fs from "fs/promises";
 import path from "path";
 import "dotenv/config";
 import chalk from "chalk";
@@ -17,21 +15,32 @@ import { v4 as uuidv4 } from "uuid";
  */
 class PersonalKnowledgeBase {
   constructor(config = {}) {
+    if (!process.env.OPENAI_API_KEY && !config.apiKey) {
+      throw new Error("缺少 OPENAI_API_KEY，请在 .env 中配置或通过参数传入 apiKey。");
+    }
+
     // 配置模型
     this.model = new ChatOpenAI({
       modelName: config.model || process.env.DEFAULT_MODEL || "gpt-4o-mini",
       temperature: config.temperature || 0.7,
-      maxTokens: config.maxTokens || 1000
+      maxTokens: config.maxTokens || 1000,
+      apiKey: config.apiKey || process.env.OPENAI_API_KEY
     });
     
     // 配置嵌入模型
-    this.embeddings = new OpenAIEmbeddings();
+    this.embeddings = new OpenAIEmbeddings({
+      apiKey: config.apiKey || process.env.OPENAI_API_KEY
+    });
     this.vectorStore = new MemoryVectorStore(this.embeddings);
     this.knowledgeDir = config.knowledgeDir || path.join(process.cwd(), "data/knowledge");
     
     // 对话历史
     this.conversationHistory = [];
     this.maxHistoryLength = config.maxHistoryLength || 10;
+
+    // 文档分块配置
+    this.chunkSize = config.chunkSize || 500;
+    this.chunkOverlap = config.chunkOverlap || 50;
     
     // 知识库统计
     this.stats = {
@@ -45,56 +54,62 @@ class PersonalKnowledgeBase {
    * 加载知识文件到向量存储
    * @returns {Promise<Object>} 加载的文档统计信息
    */
-  async loadKnowledge() {
+  async loadKnowledge(options = {}) {
     const spinner = ora(chalk.cyan("正在加载知识文件...")).start();
     
     try {
+      if (options.reset) {
+        this.vectorStore = new MemoryVectorStore(this.embeddings);
+        this.stats = { totalDocs: 0, totalChunks: 0, lastLoaded: null };
+      }
+
       const documents = [];
       const knowledgePath = this.knowledgeDir;
       
       // 检查知识目录是否存在
-      if (!fs.existsSync(knowledgePath)) {
+      try {
+        await fs.access(knowledgePath);
+      } catch {
         spinner.warn(chalk.yellow(`知识目录不存在: ${knowledgePath}`));
         return { loaded: 0, errors: 0 };
       }
       
-      const files = fs.readdirSync(knowledgePath);
+      const files = await fs.readdir(knowledgePath);
+      const supportedFiles = files.filter(file => {
+        const ext = path.extname(file).toLowerCase();
+        return ext === ".md" || ext === ".txt" || ext === ".json";
+      });
       
-      for (const file of files) {
-        if (file.endsWith('.md') || file.endsWith('.txt') || file.endsWith('.json')) {
-          const filePath = path.join(knowledgePath, file);
-          try {
-            const content = fs.readFileSync(filePath, 'utf-8');
-            
-            // 按段落分割文档
-            const chunks = this.splitContent(content, 500);
-            chunks.forEach((chunk, index) => {
-              documents.push(new Document({
-                pageContent: chunk,
-                metadata: {
-                  source: file,
-                  chunkId: uuidv4(),
-                  chunkIndex: index
-                }
-              }));
-            });
-            
-            spinner.succeed(chalk.green(`✓ ${file}`));
-            spinner.start();
-          } catch (error) {
-            spinner.fail(chalk.red(`✗ ${file}: ${error.message}`));
-            spinner.start();
-          }
+      for (const file of supportedFiles) {
+        const filePath = path.join(knowledgePath, file);
+        try {
+          const content = await fs.readFile(filePath, "utf-8");
+          const chunks = this.splitContent(content, this.chunkSize, this.chunkOverlap);
+          chunks.forEach((chunk, index) => {
+            documents.push(new Document({
+              pageContent: chunk,
+              metadata: {
+                source: file,
+                chunkId: uuidv4(),
+                chunkIndex: index
+              }
+            }));
+          });
+          
+          spinner.succeed(chalk.green(`✓ ${file}`));
+          spinner.start();
+        } catch (error) {
+          spinner.fail(chalk.red(`✗ ${file}: ${error.message}`));
+          spinner.start();
         }
       }
       
-      // 添加文档到向量存储
-      await this.vectorStore.addDocuments(documents);
+      if (documents.length > 0) {
+        await this.vectorStore.addDocuments(documents);
+      }
       
       // 更新统计
-      this.stats.totalDocs = files.filter(f => 
-        f.endsWith('.md') || f.endsWith('.txt') || f.endsWith('.json')
-      ).length;
+      this.stats.totalDocs = supportedFiles.length;
       this.stats.totalChunks = documents.length;
       this.stats.lastLoaded = new Date().toISOString();
       
@@ -118,25 +133,39 @@ class PersonalKnowledgeBase {
    * 分割内容为小块
    * @param {string} content - 原始内容
    * @param {number} chunkSize - 每块大小
+   * @param {number} overlap - 每块重叠大小
    * @returns {Array<string>} 分割后的内容块
    */
-  splitContent(content, chunkSize = 500) {
+  splitContent(content, chunkSize = 500, overlap = 50) {
     const chunks = [];
     const paragraphs = content.split(/\n\n+/);
     let currentChunk = "";
-    
+
+    const pushChunk = (chunk) => {
+      const trimmed = chunk.trim();
+      if (trimmed) chunks.push(trimmed);
+    };
+
     for (const paragraph of paragraphs) {
+      if (paragraph.length > chunkSize) {
+        pushChunk(currentChunk);
+        currentChunk = "";
+
+        for (let i = 0; i < paragraph.length; i += (chunkSize - overlap)) {
+          const part = paragraph.slice(i, i + chunkSize);
+          pushChunk(part);
+        }
+        continue;
+      }
+
       if (currentChunk.length + paragraph.length > chunkSize && currentChunk) {
-        chunks.push(currentChunk.trim());
+        pushChunk(currentChunk);
         currentChunk = "";
       }
       currentChunk += paragraph + "\n\n";
     }
-    
-    if (currentChunk.trim()) {
-      chunks.push(currentChunk.trim());
-    }
-    
+
+    pushChunk(currentChunk);
     return chunks;
   }
 
@@ -150,6 +179,15 @@ class PersonalKnowledgeBase {
     const spinner = ora(chalk.cyan("正在搜索知识库...")).start();
     
     try {
+      if (this.stats.totalChunks === 0) {
+        spinner.fail(chalk.yellow("知识库为空，请先加载知识文件"));
+        return {
+          answer: "知识库为空，请先加载知识文件。",
+          sources: [],
+          context: []
+        };
+      }
+
       // 检索相关文档
       const results = await this.vectorStore.similaritySearch(question, k);
       
@@ -229,7 +267,7 @@ ${question}`;
     const spinner = ora(chalk.cyan("正在添加文档...")).start();
     
     try {
-      const chunks = this.splitContent(text, 500);
+      const chunks = this.splitContent(text, this.chunkSize, this.chunkOverlap);
       const documents = chunks.map((chunk, index) => new Document({
         pageContent: chunk,
         metadata: {
@@ -283,7 +321,7 @@ async function interactiveMode() {
   console.log(chalk.cyan.bold('\n📚 个人知识库 v2.0\n'));
   
   const kb = new PersonalKnowledgeBase();
-  await kb.loadKnowledge();
+  await kb.loadKnowledge({ reset: true });
   
   kb.showStats();
   
@@ -330,7 +368,7 @@ async function interactiveMode() {
     }
     
     if (cmd === 'reload' || cmd === 'r') {
-      await kb.loadKnowledge();
+      await kb.loadKnowledge({ reset: true });
       continue;
     }
     

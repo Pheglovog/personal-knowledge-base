@@ -1,3 +1,4 @@
+import chalk from "chalk";
 import PersonalKnowledgeBase from "../src/index.js";
 
 /**
@@ -74,9 +75,6 @@ async function basicExample() {
   
   console.log('\n✅ 示例运行完成!');
 }
-
-// 导入 chalk 用于输出
-import chalk from 'chalk';
 
 basicExample().catch(error => {
   console.error('❌ 错误:', error.message);

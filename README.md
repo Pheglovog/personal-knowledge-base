@@ -77,6 +77,22 @@ const result = await kb.query("你的问题");
 console.log(result.answer);
 ```
 
+## 配置选项
+
+可以在初始化时传入配置：
+
+```javascript
+const kb = new PersonalKnowledgeBase({
+  model: "gpt-4o-mini",
+  temperature: 0.7,
+  maxTokens: 1000,
+  chunkSize: 500,
+  chunkOverlap: 50,
+  maxHistoryLength: 10,
+  knowledgeDir: "./data/knowledge"
+});
+```
+
 ## 技术栈
 
 - LangChain
